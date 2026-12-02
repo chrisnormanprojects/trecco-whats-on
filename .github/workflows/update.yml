@@ -35,17 +35,47 @@ jobs:
           START_DATE=$(TZ=Europe/London date +%Y-%m-%d)
           FETCH_DAYS=365
 
-          curl --fail --silent --show-error --location --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 90 \
-            "https://trouper.parkdean-resorts.com/cabaret/booking-feed-web.php?park_id=11&date=${TODAY}&days=${FETCH_DAYS}" -o "$STAGING/showdome.json"
-          curl --fail --silent --show-error --location --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 90 \
-            "https://trouper.parkdean-resorts.com/cabaret/booking-feed-web.php?park_id=111&date=${TODAY}&days=${FETCH_DAYS}" -o "$STAGING/pavilion.json"
-
-          python3 scripts/validate_listings.py "$STAGING" "$START_DATE" "$FETCH_DAYS"
-          printf '{"updated_at":"%s","updated_at_utc":"%s","start_date":"%s","days_requested":%s}\n' \
-            "$(TZ=Europe/London date '+%d %B %Y at %H:%M')" \
-            "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$START_DATE" "$FETCH_DAYS" > "$STAGING/meta.json"
-          cp "$STAGING/"*.json data/
-          echo "Both feeds validated successfully; checked at $(date -u '+%Y-%m-%d %H:%M UTC')." >> "$GITHUB_STEP_SUMMARY"
+          SUCCESS=0
+          for VENUE in showdome pavilion; do
+            if [ "$VENUE" = showdome ]; then PARK_ID=11; else PARK_ID=111; fi
+            echo "Fetching $VENUE (park_id=$PARK_ID)"
+            if curl --fail --silent --show-error --location --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 90 \
+              "https://trouper.parkdean-resorts.com/cabaret/booking-feed-web.php?park_id=${PARK_ID}&date=${TODAY}&days=${FETCH_DAYS}" -o "$STAGING/$VENUE.json" &&
+              python3 -c 'import sys; from pathlib import Path; from datetime import date; from scripts.validate_listings import validate; validate(Path(sys.argv[1]), date.fromisoformat(sys.argv[2]), int(sys.argv[3]))' "$STAGING/$VENUE.json" "$START_DATE" "$FETCH_DAYS"; then
+              cp "$STAGING/$VENUE.json" "data/$VENUE.json"
+              touch "$STAGING/$VENUE.ok"
+              SUCCESS=$((SUCCESS+1))
+              echo "$VENUE: validated successfully" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::$VENUE fetch or validation failed; retaining previous snapshot"
+              echo "$VENUE: failed; previous snapshot retained" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ "$SUCCESS" -eq 0 ]; then
+            echo "::error::Neither Parkdean feed could be refreshed"
+            exit 1
+          fi
+          python3 - "$STAGING" "$START_DATE" "$FETCH_DAYS" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+          staging = Path(sys.argv[1])
+          path = Path("data/meta.json")
+          meta = json.loads(path.read_text())
+          previous = meta["updated_at_utc"]
+          venues = meta.get("venues", {})
+          now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          for venue in ("showdome", "pavilion"):
+              if (staging / (venue + ".ok")).exists():
+                  venues[venue] = {"updated_at_utc": now, "start_date": sys.argv[2]}
+              else:
+                  venues.setdefault(venue, {"updated_at_utc": previous, "start_date": meta.get("start_date")})
+          oldest = min(v["updated_at_utc"] for v in venues.values())
+          dt = datetime.fromisoformat(oldest.replace("Z", "+00:00")).astimezone(ZoneInfo("Europe/London"))
+          meta.update(updated_at_utc=oldest, updated_at=dt.strftime("%d %B %Y at %H:%M"), start_date=min(v["start_date"] for v in venues.values() if v.get("start_date")), days_requested=int(sys.argv[3]), venues=venues)
+          path.write_text(json.dumps(meta, separators=(",", ":")) + "\n")
+          PY
 
       - name: Commit refreshed data
         shell: bash
